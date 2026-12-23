@@ -921,6 +921,103 @@ describe("session.compaction.process", () => {
     }),
   )
 
+  it.instance(
+    "continue prompt keeps the instructions of the prompt it continues, through repeated compactions",
+    Effect.gen(function* () {
+      const ssn = yield* SessionNs.Service
+      const session = yield* ssn.create({})
+      const compact = Effect.fnUntraced(function* () {
+        yield* SessionCompaction.use.create({ sessionID: session.id, agent: "build", model: ref, auto: true })
+        const msgs = yield* ssn.messages({ sessionID: session.id })
+        const marker = msgs.at(-1)!.info
+        yield* SessionCompaction.use.process({
+          parentID: marker.id,
+          messages: msgs,
+          sessionID: session.id,
+          auto: true,
+        })
+        const last = (yield* ssn.messages({ sessionID: session.id })).at(-1)!
+        expect(last.parts[0]).toMatchObject({ metadata: { compaction_continue: true } })
+        // The compaction request itself carries no instructions: they are not for the model that writes the summary.
+        expect(marker).not.toHaveProperty("system")
+        if (last.info.role !== "user") throw new Error("expected a user message")
+        return { system: last.info.system, tools: last.info.tools, format: last.info.format }
+      })
+      const first = {
+        system: "first run",
+        tools: { bash: false },
+        format: new SessionV1.OutputFormatJsonSchema({ type: "json_schema", schema: { type: "object" }, retryCount: 2 }),
+      }
+
+      const one = yield* createUserMessage(session.id, "one")
+      yield* ssn.updateMessage({ ...one, ...first })
+      expect(yield* compact()).toEqual(first)
+      expect(yield* compact()).toEqual(first)
+
+      const two = yield* createUserMessage(session.id, "two")
+      yield* ssn.updateMessage({ ...two, system: "second run" })
+      expect(yield* compact()).toEqual({ system: "second run", tools: undefined, format: undefined })
+
+      yield* createUserMessage(session.id, "three")
+      expect(yield* compact()).toEqual({ system: undefined, tools: undefined, format: undefined })
+    }),
+  )
+
+  itCompaction.instance(
+    "continue prompt keeps the instructions of a prompt that arrives while the summary is written",
+    () => {
+      const stub = llm()
+      let arrive: Effect.Effect<unknown> = Effect.void
+      stub.push((input) => Stream.unwrap(arrive.pipe(Effect.as(reply("summary")(input)))))
+      return Effect.gen(function* () {
+        const ssn = yield* SessionNs.Service
+        const session = yield* ssn.create({})
+        const one = yield* createUserMessage(session.id, "one")
+        yield* ssn.updateMessage({ ...one, system: "first run", tools: { bash: false } })
+        arrive = createUserMessage(session.id, "two").pipe(
+          Effect.flatMap((two) => ssn.updateMessage({ ...two, system: "second run" })),
+          Effect.provideService(SessionNs.Service, ssn),
+        )
+        yield* SessionCompaction.use.create({ sessionID: session.id, agent: "build", model: ref, auto: true })
+        const msgs = yield* ssn.messages({ sessionID: session.id })
+        yield* SessionCompaction.use.process({
+          parentID: msgs.at(-1)!.info.id,
+          messages: msgs,
+          sessionID: session.id,
+          auto: true,
+        })
+        const last = (yield* ssn.messages({ sessionID: session.id })).at(-1)!
+        expect(last.parts[0]).toMatchObject({ metadata: { compaction_continue: true } })
+        expect(last.info).toMatchObject({ system: "second run" })
+        expect(last.info).not.toHaveProperty("tools")
+      }).pipe(withCompaction({ llm: stub.llmLayer }))
+    },
+  )
+
+  it.instance(
+    "replays a prompt with structured output after an overflow",
+    Effect.gen(function* () {
+      const ssn = yield* SessionNs.Service
+      const session = yield* ssn.create({})
+      yield* createUserMessage(session.id, "earlier")
+      const format = new SessionV1.OutputFormatJsonSchema({ type: "json_schema", schema: { type: "object" } })
+      const prompt = yield* createUserMessage(session.id, "prompt")
+      yield* ssn.updateMessage({ ...prompt, system: "run", format })
+      yield* SessionCompaction.use.create({ sessionID: session.id, agent: "build", model: ref, auto: true, overflow: true })
+      const msgs = yield* ssn.messages({ sessionID: session.id })
+      yield* SessionCompaction.use.process({
+        parentID: msgs.at(-1)!.info.id,
+        messages: msgs,
+        sessionID: session.id,
+        auto: true,
+        overflow: true,
+      })
+      const last = (yield* ssn.messages({ sessionID: session.id })).at(-1)!
+      expect(last.info).toMatchObject({ role: "user", system: "run", format: { type: "json_schema" } })
+      expect(last.parts[0]).toMatchObject({ type: "text", text: "prompt" })
+    }),
+  )
+
   itCompaction.instance(
     "persists tail_start_id for retained recent turns",
     Effect.gen(function* () {

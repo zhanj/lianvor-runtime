@@ -12,7 +12,7 @@ import { Plugin } from "@/plugin"
 import { Config } from "@/config/config"
 import { NotFoundError } from "@/storage/storage"
 
-import { Effect, Layer, Context } from "effect"
+import { Effect, Layer, Context, Option, Schema } from "effect"
 import { InstanceState } from "@/effect/instance-state"
 import { isOverflow as overflow, usable } from "./overflow"
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
@@ -22,6 +22,15 @@ import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { buildPrompt } from "@opencode-ai/core/session/compaction"
 import { SessionCompactionEvent } from "@opencode-ai/schema/session-compaction-event"
+
+const decodeFormat = Schema.decodeUnknownSync(SessionV1.Format)
+
+/** What a prompt asks of the model, for the message that continues it. A stored format is plain data: only a decoded one can be saved again. */
+const instructions = (info: SessionV1.User) => ({
+  format: info.format && decodeFormat(info.format),
+  tools: info.tools,
+  system: info.system,
+})
 
 export const Event = SessionCompactionEvent
 
@@ -429,9 +438,7 @@ const layer = Layer.effect(
             time: { created: Date.now() },
             agent: original.agent,
             model: original.model,
-            format: original.format,
-            tools: original.tools,
-            system: original.system,
+            ...instructions(original),
           })
           for (const part of replay.parts) {
             if (part.type === "compaction") continue
@@ -470,6 +477,16 @@ const layer = Layer.effect(
               { enabled: true },
             )).enabled
           ) {
+            // The model reads instructions from the last user message, so the follow-up keeps those of the prompt it continues.
+            // Looked up now: a new prompt may have arrived while the summary was written.
+            const original = Option.getOrUndefined(
+              yield* session
+                .findMessage(
+                  input.sessionID,
+                  (m) => m.info.role === "user" && !m.parts.some((p) => p.type === "compaction"),
+                )
+                .pipe(Effect.orDie),
+            )?.info
             const continueMsg = yield* session.updateMessage({
               id: MessageID.ascending(),
               role: "user",
@@ -477,6 +494,7 @@ const layer = Layer.effect(
               time: { created: Date.now() },
               agent: userMessage.agent,
               model: userMessage.model,
+              ...(original?.role === "user" ? instructions(original) : {}),
             })
             const text =
               (input.overflow
