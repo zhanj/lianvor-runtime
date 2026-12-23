@@ -7,6 +7,10 @@ on:
         description: "Lianvor Runtime version without the v prefix"
         required: true
         type: string
+      models_url:
+        description: "Model catalogue to build in; a release asset keeps the models of that release"
+        default: https://models.dev/api.json
+        type: string
 
 permissions:
   contents: read
@@ -16,8 +20,10 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Download models.dev snapshot
+        env:
+          MODELS_URL: ${{ inputs.models_url }}
         run: |
-          curl --fail --location --retry 3 --output models-dev-api.json https://models.dev/api.json
+          curl --fail --location --retry 3 --output models-dev-api.json "$MODELS_URL"
           test -s models-dev-api.json
           sha256sum models-dev-api.json
 
