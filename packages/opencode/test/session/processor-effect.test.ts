@@ -4,7 +4,7 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { expect } from "bun:test"
 import { tool } from "ai"
-import { Cause, Effect, Exit, Fiber, Layer, Stream } from "effect"
+import { Cause, Effect, Exit, Fiber, Layer, Option, Stream } from "effect"
 import path from "path"
 import z from "zod"
 import type { Agent } from "../../src/agent/agent"
@@ -250,6 +250,31 @@ const fragmentFailureLLM = Layer.succeed(
 )
 const fragmentFailureEnv = LayerNode.compile(root, [...replacements, [LLM.node, fragmentFailureLLM]])
 const itFragmentFailure = testEffect(fragmentFailureEnv)
+
+// Stands for runtimes that run a tool themselves and report it only through their events.
+let ranToolRequests = 0
+const ranToolLLM = Layer.succeed(
+  LLM.Service,
+  LLM.Service.of({
+    stream: (input) =>
+      Stream.unwrap(
+        Effect.gen(function* () {
+          ranToolRequests++
+          const call = { id: "call-1", name: "lookup", providerExecuted: true }
+          const value = yield* Effect.promise(async () =>
+            input.tools.lookup.execute?.({}, { toolCallId: call.id, messages: [] }),
+          )
+          return Stream.make(
+            LLMEvent.stepStart({ index: 0 }),
+            LLMEvent.toolCall({ ...call, input: {} }),
+            LLMEvent.toolResult({ ...call, result: { type: "json", value } }),
+            LLMEvent.providerError({ message: "Rate limit reached for model" }),
+          )
+        }),
+      ),
+  }),
+)
+const itRanTool = testEffect(LayerNode.compile(root, [...replacements, [LLM.node, ranToolLLM]]))
 
 const boot = Effect.fn("test.boot")(function* () {
   const processors = yield* SessionProcessor.Service
@@ -880,12 +905,15 @@ it.live("session.processor effect tests drop what a broken attempt stored when i
       Effect.gen(function* () {
         const { processors, session, provider } = yield* boot()
         const stored = defer<void>()
+        const updates = new Map<string, string>()
         const runs: string[] = []
         const events = yield* EventV2Bridge.Service
         const off = yield* events.listen((evt) => {
           if (evt.type !== MessageV2.Event.PartUpdated.type) return Effect.void
           const data = evt.data as typeof MessageV2.Event.PartUpdated.data.Type
-          if (data.part.type === "tool") stored.resolve()
+          if (data.part.type !== "tool") return Effect.void
+          stored.resolve()
+          updates.set(data.part.id, data.part.state.status)
           return Effect.void
         })
 
@@ -943,6 +971,8 @@ it.live("session.processor effect tests drop what a broken attempt stored when i
         expect(yield* llm.calls).toBe(2)
         expect(runs).toEqual(["weather"])
         expect(calls.map((part) => part.state.status)).toEqual(["completed"])
+        // A client that only follows updates must see the dropped call end too.
+        expect([...updates.values()]).toEqual(["error", "completed"])
         expect(parts.filter((part) => part.type === "reasoning")).toEqual([])
         expect(parts.filter((part) => part.type === "text").map((part) => part.text)).toEqual(["whole"])
         expect(parts.filter((part) => part.type === "step-start")).toHaveLength(1)
@@ -1246,6 +1276,54 @@ itFragmentFailure.live("session.processor effect tests retain partial legacy par
         expect(seen).toContain(MessageV2.Event.PartUpdated.type)
         expect(seen).toContain(Session.Event.Error.type)
         expect(seen.filter((type) => type.startsWith("session.next."))).toEqual([])
+      }),
+    { config: cfg },
+  ),
+)
+
+itRanTool.live("session.processor effect tests do not retry after a runtime ran a tool itself", () =>
+  provideTmpdirInstance(
+    (dir) =>
+      Effect.gen(function* () {
+        const { processors, session, provider } = yield* boot()
+        const chat = yield* session.create({})
+        const parent = yield* user(chat.id, "ran tool")
+        const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+        const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+        const handle = yield* processors.create({ assistantMessage: msg, sessionID: chat.id, model: mdl })
+        let runs = 0
+
+        const value = yield* handle
+          .process({
+            user: {
+              id: parent.id,
+              sessionID: chat.id,
+              role: "user",
+              time: parent.time,
+              agent: parent.agent,
+              model: { providerID: ref.providerID, modelID: ref.modelID },
+            } satisfies SessionV1.User,
+            sessionID: chat.id,
+            model: mdl,
+            agent: agent(),
+            system: [],
+            messages: [{ role: "user", content: "ran tool" }],
+            tools: {
+              lookup: tool({
+                inputSchema: z.object({}),
+                execute: async () => ({ title: "Lookup", output: `run ${++runs}`, metadata: {} }),
+              }),
+            },
+          })
+          // Bounds the test: this error is retried without a limit when no tool ran.
+          .pipe(Effect.timeoutOption("5 seconds"))
+
+        const calls = (yield* MessageV2.parts(msg.id)).filter((part) => part.type === "tool")
+        expect(runs).toBe(1)
+        expect(ranToolRequests).toBe(1)
+        expect(Option.getOrUndefined(value)).toBe("stop")
+        expect(handle.message.error).toBeDefined()
+        expect(calls.map((part) => part.state.status)).toEqual(["completed"])
       }),
     { config: cfg },
   ),

@@ -534,6 +534,27 @@ const layer = Layer.effect(
         }
       })
 
+      const abortToolCalls = Effect.fn("SessionProcessor.abortToolCalls")(function* () {
+        for (const toolCallID of Object.keys(ctx.toolcalls)) {
+          const match = yield* readToolCall(toolCallID)
+          if (!match) continue
+          const part = match.part
+          const end = Date.now()
+          const metadata = "metadata" in part.state && isRecord(part.state.metadata) ? part.state.metadata : {}
+          yield* session.updatePart({
+            ...part,
+            state: {
+              ...part.state,
+              status: "error",
+              error: "Tool execution aborted",
+              metadata: { ...metadata, interrupted: true },
+              time: { start: "time" in part.state ? part.state.time.start : end, end },
+            },
+          })
+        }
+        ctx.toolcalls = {}
+      })
+
       const cleanup = Effect.fn("SessionProcessor.cleanup")(function* () {
         if (ctx.snapshot) {
           const patch = yield* snapshot.patch(ctx.snapshot)
@@ -572,24 +593,7 @@ const layer = Layer.effect(
           { concurrency: "unbounded" },
         )
 
-        for (const toolCallID of Object.keys(ctx.toolcalls)) {
-          const match = yield* readToolCall(toolCallID)
-          if (!match) continue
-          const part = match.part
-          const end = Date.now()
-          const metadata = "metadata" in part.state && isRecord(part.state.metadata) ? part.state.metadata : {}
-          yield* session.updatePart({
-            ...part,
-            state: {
-              ...part.state,
-              status: "error",
-              error: "Tool execution aborted",
-              metadata: { ...metadata, interrupted: true },
-              time: { start: "time" in part.state ? part.state.time.start : end, end },
-            },
-          })
-        }
-        ctx.toolcalls = {}
+        yield* abortToolCalls()
         ctx.assistantMessage.time.completed = Date.now()
         yield* session.updateMessage(ctx.assistantMessage)
       })
@@ -630,10 +634,28 @@ const layer = Layer.effect(
         ctx.needsCompaction = false
         ctx.shouldBreak = (yield* config.get()).experimental?.continue_loop_on_deny !== true
 
+        let toolStarted = false
+        const tools = Object.fromEntries(
+          Object.entries(streamInput.tools).map(([name, item]) => {
+            const execute = item.execute
+            if (!execute) return [name, item]
+            return [
+              name,
+              {
+                ...item,
+                execute: (...args: Parameters<typeof execute>) => {
+                  toolStarted = true
+                  return execute(...args)
+                },
+              },
+            ]
+          }),
+        )
+
         return yield* Effect.gen(function* () {
           yield* Effect.gen(function* () {
             yield* status.set(ctx.sessionID, { type: "busy" })
-            const stream = llm.stream(streamInput)
+            const stream = llm.stream({ ...streamInput, tools })
 
             yield* stream.pipe(
               Stream.tap((event) => handleEvent(event)),
@@ -653,6 +675,8 @@ const layer = Layer.effect(
               (cause) => !Cause.hasInterruptsOnly(cause),
               (cause) => Effect.fail(Cause.squash(cause)),
             ),
+            // Sending the input again would run the tool again, whichever runtime ran it.
+            Effect.catchIf(() => toolStarted, halt),
             Effect.retry(
               SessionRetry.policy({
                 provider: input.model.providerID,
@@ -662,7 +686,8 @@ const layer = Layer.effect(
                     // The retry sends the same input again, so nothing the broken attempt stored may stay beside it.
                     ctx.currentText = undefined
                     ctx.reasoningMap = {}
-                    ctx.toolcalls = {}
+                    // Some clients only follow part updates, so close the open calls before removing them.
+                    yield* abortToolCalls()
                     const parts = yield* MessageV2.parts(ctx.assistantMessage.id).pipe(
                       Effect.provideService(Database.Service, database),
                     )

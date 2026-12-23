@@ -16,17 +16,20 @@ export function endAfterToolCall(input: {
 }) {
   const reader = input.stream.getReader()
   let called = false
+  let finished = false
 
   const end = (controller: ReadableStreamDefaultController<LanguageModelV3StreamPart>, error: unknown) => {
     input.onBreak(error)
-    controller.enqueue({
-      type: "finish",
-      finishReason: { unified: "tool-calls", raw: undefined },
-      usage: {
-        inputTokens: { total: undefined, noCache: undefined, cacheRead: undefined, cacheWrite: undefined },
-        outputTokens: { total: undefined, text: undefined, reasoning: undefined },
-      },
-    })
+    // After the provider's own finish only the close is missing; a second one would replace its reason and usage.
+    if (!finished)
+      controller.enqueue({
+        type: "finish",
+        finishReason: { unified: "tool-calls", raw: undefined },
+        usage: {
+          inputTokens: { total: undefined, noCache: undefined, cacheRead: undefined, cacheWrite: undefined },
+          outputTokens: { total: undefined, text: undefined, reasoning: undefined },
+        },
+      })
     controller.close()
   }
 
@@ -40,8 +43,10 @@ export function endAfterToolCall(input: {
             end(controller, part.error)
             return reader.cancel()
           }
-          // Provider-executed calls run on the provider's side, inside the request itself.
+          // The AI SDK does not run provider-executed calls and could not wait for them. Most run on the provider's
+          // side; workflow models run ours over their own connection, and the processor does not retry after those.
           if (part.type === "tool-call" && !part.providerExecuted) called = true
+          if (part.type === "finish") finished = true
           controller.enqueue(part)
         },
         (error) => {
