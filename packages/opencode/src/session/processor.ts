@@ -632,8 +632,6 @@ const layer = Layer.effect(
 
         return yield* Effect.gen(function* () {
           yield* Effect.gen(function* () {
-            ctx.currentText = undefined
-            ctx.reasoningMap = {}
             yield* status.set(ctx.sessionID, { type: "busy" })
             const stream = llm.stream(streamInput)
 
@@ -659,15 +657,26 @@ const layer = Layer.effect(
               SessionRetry.policy({
                 provider: input.model.providerID,
                 parse,
-                set: (info) => {
-                  return status.set(ctx.sessionID, {
-                    type: "retry",
-                    attempt: info.attempt,
-                    message: info.message,
-                    action: info.action,
-                    next: info.next,
-                  })
-                },
+                set: (info) =>
+                  Effect.gen(function* () {
+                    // The retry sends the same input again, so nothing the broken attempt stored may stay beside it.
+                    ctx.currentText = undefined
+                    ctx.reasoningMap = {}
+                    ctx.toolcalls = {}
+                    const parts = yield* MessageV2.parts(ctx.assistantMessage.id).pipe(
+                      Effect.provideService(Database.Service, database),
+                    )
+                    yield* Effect.forEach(parts, (part) =>
+                      session.removePart({ sessionID: part.sessionID, messageID: part.messageID, partID: part.id }),
+                    )
+                    yield* status.set(ctx.sessionID, {
+                      type: "retry",
+                      attempt: info.attempt,
+                      message: info.message,
+                      action: info.action,
+                      next: info.next,
+                    })
+                  }),
               }),
             ),
             Effect.catch(halt),

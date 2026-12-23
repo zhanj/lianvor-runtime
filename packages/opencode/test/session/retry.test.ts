@@ -115,6 +115,42 @@ describe("session.retry.delay", () => {
       })
     }),
   )
+
+  // Steps the schedule without waiting out its delays.
+  const attempts = (error: SessionV1.APIError, limit: number) =>
+    Effect.gen(function* () {
+      const seen: number[] = []
+      const step = yield* Schedule.toStep(
+        SessionRetry.policy({
+          provider: "test",
+          parse: () => error,
+          set: (info) => Effect.sync(() => seen.push(info.attempt)),
+        }),
+      )
+      yield* Effect.forEach(Array.from({ length: limit }), () => step(0, error)).pipe(Effect.ignore)
+      return seen.length
+    })
+
+  it.live("policy gives up on a connection that keeps breaking", () =>
+    Effect.gen(function* () {
+      const error = Schema.decodeUnknownSync(SessionV1.APIError.Schema)(
+        MessageV2.fromError(Object.assign(new Error("socket closed"), { code: "ECONNRESET" }), { providerID }),
+      )
+      expect(yield* attempts(error, 20)).toBe(SessionRetry.RETRY_MAX_TRANSPORT)
+    }),
+  )
+
+  it.live("policy keeps retrying rate limits and server errors", () =>
+    Effect.gen(function* () {
+      const base = { message: "boom", isRetryable: true }
+      const limited = { ...base, statusCode: 429, responseHeaders: { "retry-after-ms": "0" } }
+      const overloaded = { ...base, responseBody: '{"type":"error"}' }
+      for (const data of [limited, { ...base, statusCode: 503 }, overloaded]) {
+        const error = Schema.decodeUnknownSync(SessionV1.APIError.Schema)(new SessionV1.APIError(data).toObject())
+        expect(yield* attempts(error, 20)).toBe(20)
+      }
+    }),
+  )
 })
 
 describe("session.retry.retryable", () => {

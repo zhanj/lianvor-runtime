@@ -95,6 +95,31 @@ function agent(): Agent.Info {
   }
 }
 
+function textChunk(content: string) {
+  return { id: "chatcmpl-test", object: "chat.completion.chunk", choices: [{ delta: { content } }] }
+}
+
+function toolChunk(input: { index: number; id: string; name: string; args: string }) {
+  return {
+    id: "chatcmpl-test",
+    object: "chat.completion.chunk",
+    choices: [
+      {
+        delta: {
+          tool_calls: [
+            {
+              index: input.index,
+              id: input.id,
+              type: "function",
+              function: { name: input.name, arguments: input.args },
+            },
+          ],
+        },
+      },
+    ],
+  }
+}
+
 function defer<T>() {
   let resolve!: (value: T | PromiseLike<T>) => void
   const promise = new Promise<T>((done) => {
@@ -761,6 +786,166 @@ it.live("session.processor effect tests complete AI SDK tool calls when native f
         expect(call.state.metadata).toEqual({ source: "test" })
         expect(call.state.time.start).toBeDefined()
         expect(call.state.time.end).toBeDefined()
+      }),
+    { config: (url) => providerCfg(url) },
+  ),
+)
+
+it.live("session.processor effect tests run a tool once when the stream breaks after its call", () =>
+  provideTmpdirServer(
+    ({ dir, llm }) =>
+      Effect.gen(function* () {
+        const { processors, session, provider } = yield* boot()
+        const started = defer<void>()
+        const runs: string[] = []
+        let aborted = false
+
+        // The first call is complete and running at the break; the second one's arguments are still streaming.
+        yield* llm.push(
+          raw({
+            head: [
+              textChunk("looking"),
+              toolChunk({ index: 0, id: "call_1", name: "lookup", args: '{"query":"weather"}' }),
+              toolChunk({ index: 1, id: "call_2", name: "lookup", args: '{"que' }),
+            ],
+            wait: started.promise,
+            reset: true,
+          }),
+          reply().tool("lookup", { query: "weather" }),
+        )
+
+        const chat = yield* session.create({})
+        const parent = yield* user(chat.id, "tool")
+        const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+        const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+        const handle = yield* processors.create({
+          assistantMessage: msg,
+          sessionID: chat.id,
+          model: mdl,
+        })
+
+        const value = yield* handle.process({
+          user: {
+            id: parent.id,
+            sessionID: chat.id,
+            role: "user",
+            time: parent.time,
+            agent: parent.agent,
+            model: { providerID: ref.providerID, modelID: ref.modelID },
+          } satisfies SessionV1.User,
+          sessionID: chat.id,
+          model: mdl,
+          agent: agent(),
+          system: [],
+          messages: [{ role: "user", content: "tool" }],
+          tools: {
+            lookup: tool({
+              description: "Look up information",
+              inputSchema: z.object({ query: z.string() }),
+              execute: async (input, options) => {
+                runs.push(input.query)
+                started.resolve()
+                // Longer than the grace period that cleanup gives to tools of a failed step.
+                await Bun.sleep(600)
+                aborted = options.abortSignal?.aborted ?? false
+                return { title: "Weather lookup", output: `result:${input.query}`, metadata: {} }
+              },
+            }),
+          },
+        })
+
+        const parts = yield* MessageV2.parts(msg.id)
+        const calls = parts.filter((part): part is SessionV1.ToolPart => part.type === "tool")
+
+        expect(value).toBe("continue")
+        expect(runs).toEqual(["weather"])
+        expect(aborted).toBe(false)
+        expect(yield* llm.calls).toBe(1)
+        expect(handle.message.error).toBeUndefined()
+        expect(handle.message.finish).toBe("tool-calls")
+        expect(parts.filter((part) => part.type === "text").map((part) => part.text)).toEqual(["looking"])
+        expect(calls.map((part) => [part.callID, part.state.status])).toEqual([
+          ["call_1", "completed"],
+          ["call_2", "error"],
+        ])
+        if (calls[0].state.status === "completed") expect(calls[0].state.output).toBe("result:weather")
+      }),
+    { config: (url) => providerCfg(url) },
+  ),
+)
+
+it.live("session.processor effect tests drop what a broken attempt stored when it is retried", () =>
+  provideTmpdirServer(
+    ({ dir, llm }) =>
+      Effect.gen(function* () {
+        const { processors, session, provider } = yield* boot()
+        const stored = defer<void>()
+        const runs: string[] = []
+        const events = yield* EventV2Bridge.Service
+        const off = yield* events.listen((evt) => {
+          if (evt.type !== MessageV2.Event.PartUpdated.type) return Effect.void
+          const data = evt.data as typeof MessageV2.Event.PartUpdated.data.Type
+          if (data.part.type === "tool") stored.resolve()
+          return Effect.void
+        })
+
+        yield* llm.push(
+          reply()
+            .reason("thinking")
+            .text("partial")
+            .pendingTool("lookup", { query: "weather" })
+            .wait(stored.promise)
+            .reset(),
+          reply().text("whole").tool("lookup", { query: "weather" }),
+        )
+
+        const chat = yield* session.create({})
+        const parent = yield* user(chat.id, "retry")
+        const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+        const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+        const handle = yield* processors.create({
+          assistantMessage: msg,
+          sessionID: chat.id,
+          model: mdl,
+        })
+
+        const value = yield* handle.process({
+          user: {
+            id: parent.id,
+            sessionID: chat.id,
+            role: "user",
+            time: parent.time,
+            agent: parent.agent,
+            model: { providerID: ref.providerID, modelID: ref.modelID },
+          } satisfies SessionV1.User,
+          sessionID: chat.id,
+          model: mdl,
+          agent: agent(),
+          system: [],
+          messages: [{ role: "user", content: "retry" }],
+          tools: {
+            lookup: tool({
+              description: "Look up information",
+              inputSchema: z.object({ query: z.string() }),
+              execute: async (input) => {
+                runs.push(input.query)
+                return { title: "Weather lookup", output: `result:${input.query}`, metadata: {} }
+              },
+            }),
+          },
+        })
+
+        yield* off
+        const parts = yield* MessageV2.parts(msg.id)
+        const calls = parts.filter((part): part is SessionV1.ToolPart => part.type === "tool")
+
+        expect(value).toBe("continue")
+        expect(yield* llm.calls).toBe(2)
+        expect(runs).toEqual(["weather"])
+        expect(calls.map((part) => part.state.status)).toEqual(["completed"])
+        expect(parts.filter((part) => part.type === "reasoning")).toEqual([])
+        expect(parts.filter((part) => part.type === "text").map((part) => part.text)).toEqual(["whole"])
+        expect(parts.filter((part) => part.type === "step-start")).toHaveLength(1)
       }),
     { config: (url) => providerCfg(url) },
   ),

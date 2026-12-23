@@ -14,7 +14,8 @@ import { GitLabWorkflowLanguageModel } from "gitlab-ai-provider"
 import { ProviderTransform } from "@/provider/transform"
 import { Config } from "@/config/config"
 import type { Agent } from "@/agent/agent"
-import type { MessageV2 } from "./message-v2"
+import { MessageV2 } from "./message-v2"
+import { SessionRetry } from "./retry"
 import { Plugin } from "@/plugin"
 import { Permission } from "@/permission"
 import { EventV2Bridge } from "@/event-v2-bridge"
@@ -29,6 +30,7 @@ import * as OtelTracer from "@effect/opentelemetry/Tracer"
 import { LLMAISDK } from "./llm/ai-sdk"
 import { LLMNativeRuntime } from "./llm/native-runtime"
 import { LLMRequestPrep } from "./llm/request"
+import { LLMToolCallBreak } from "./llm/tool-call-break"
 
 export const OUTPUT_TOKEN_MAX = ProviderTransform.OUTPUT_TOKEN_MAX
 
@@ -337,6 +339,33 @@ const live: Layer.Layer<
                     )
                   }
                   return args.params
+                },
+                async wrapStream(args) {
+                  const result = await args.doStream()
+                  return {
+                    ...result,
+                    stream: LLMToolCallBreak.endAfterToolCall({
+                      stream: result.stream,
+                      retryable: (error) =>
+                        SessionRetry.retryable(
+                          MessageV2.fromError(error, {
+                            providerID: input.model.providerID,
+                            aborted: input.abort.aborted,
+                          }),
+                          input.model.providerID,
+                        ) !== undefined,
+                      onBreak: (error) => {
+                        bridge.fork(
+                          Effect.logWarning("stream broke after a tool call; ending the step with its results", {
+                            providerID: input.model.providerID,
+                            modelID: input.model.id,
+                            "session.id": input.sessionID,
+                            error,
+                          }),
+                        )
+                      },
+                    }),
+                  }
                 },
               },
             ],

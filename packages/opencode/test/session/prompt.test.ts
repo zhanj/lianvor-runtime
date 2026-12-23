@@ -877,6 +877,50 @@ it.instance("loop continues when finish is stop but assistant has tool parts", (
   }),
 )
 
+it.instance("loop continues from a tool result when the stream breaks after the call", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(providerCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const session = yield* sessions.create({
+      title: "Pinned",
+      permission: [{ permission: "*", pattern: "*", action: "allow" }],
+    })
+    yield* prompt.prompt({
+      sessionID: session.id,
+      agent: "build",
+      noReply: true,
+      parts: [{ type: "text", text: "find text files" }],
+    })
+    const stored = Promise.withResolvers<void>()
+    const events = yield* EventV2Bridge.Service
+    const off = yield* events.listen((evt) => {
+      if (evt.type !== MessageV2.Event.PartUpdated.type) return Effect.void
+      const data = evt.data as typeof MessageV2.Event.PartUpdated.data.Type
+      if (data.part.type === "tool" && data.part.state.status === "running") stored.resolve()
+      return Effect.void
+    })
+    yield* llm.push(reply().tool("glob", { pattern: "**/*.txt" }).wait(stored.promise).reset())
+    // What a repeated request would get: the same call again.
+    yield* llm.pushMatch(
+      (hit) => !JSON.stringify(hit.body.messages).includes('"role":"tool"'),
+      reply().tool("glob", { pattern: "**/*.txt" }),
+    )
+    yield* llm.text("done")
+
+    const result = yield* prompt.loop({ sessionID: session.id })
+    yield* off
+    const tools = (yield* MessageV2.filterCompactedEffect(session.id))
+      .flatMap((msg) => msg.parts)
+      .filter((part) => part.type === "tool")
+
+    expect(tools).toHaveLength(1)
+    expect(tools[0].state.status).toBe("completed")
+    expect(yield* llm.calls).toBe(2)
+    expect(result.parts.some((part) => part.type === "text" && part.text === "done")).toBe(true)
+  }),
+)
+
 it.instance("failed subtask preserves metadata on error tool state", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig((url) => ({
